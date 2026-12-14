@@ -28,7 +28,7 @@ Fully offline and deterministic: same input, same output, every run.
 ## Quickstart
 
 ```bash
-git clone https://github.com/soyangusmacgyver/csv-diff-auditor.git
+git clone https://github.com/IverSantigoRinconPrada/csv-diff-auditor.git
 cd csv-diff-auditor
 python -m venv .venv
 # Windows:  .venv\Scripts\activate
