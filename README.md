@@ -3,6 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-orange)](pyproject.toml)
+[![CI](https://github.com/IverSantigoRinconPrada/csv-diff-auditor/actions/workflows/ci.yml/badge.svg)](https://github.com/IverSantigoRinconPrada/csv-diff-auditor/actions/workflows/ci.yml)
 
 Deterministic CSV/XLSX diff and change-audit CLI. Compare two tabular files
 row by row on a key column, see exactly which rows were added, removed, or
