@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pandas as pd
+from openpyxl.utils.exceptions import InvalidFileException
 
 __all__ = [
     "DiffResult",
@@ -69,27 +71,53 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def _file_is_blank(p: Path) -> bool:
+    """True if the file holds nothing but whitespace/BOM (no header, no rows)."""
+    try:
+        return p.read_bytes().removeprefix(b"\xef\xbb\xbf").strip() == b""
+    except OSError:
+        return False
+
+
 def load_table(path: str | Path) -> pd.DataFrame:
     """Load a CSV or XLSX/XLS file into a normalized DataFrame.
 
+    A completely empty file (0 bytes, or only whitespace/BOM) loads as an
+    empty DataFrame with no columns, so ``compare_tables`` yields a graceful
+    empty diff instead of a parser crash. A header-only file loads as a
+    zero-row DataFrame carrying its columns.
+
     Raises:
         FileNotFoundError: if the path does not exist.
-        ValueError: if the extension is unsupported.
+        ValueError: if the path is a directory, the extension is
+            unsupported, or an Excel file is corrupt/unreadable.
     """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"File not found: {p}")
+    if p.is_dir():
+        raise ValueError(f"Expected a file but found a directory: {p}")
     suffix = p.suffix.lower()
+    if suffix not in {".csv", ".xlsx", ".xls"}:
+        raise ValueError(f"Unsupported file extension '{suffix}' for {p}; use .csv or .xlsx")
+    if p.stat().st_size == 0:
+        return normalize_columns(pd.DataFrame())
     if suffix == ".csv":
-        df = pd.read_csv(p, dtype=object, keep_default_na=False, encoding="utf-8-sig")
+        try:
+            df = pd.read_csv(p, dtype=object, keep_default_na=False, encoding="utf-8-sig")
+        except pd.errors.EmptyDataError as exc:
+            if _file_is_blank(p):
+                return normalize_columns(pd.DataFrame())
+            raise ValueError(f"Could not parse CSV file {p}: {exc}") from exc
         # Empty strings read with keep_default_na=False stay ""; convert
         # only truly empty strings handling below, but try numeric coercion
         # per column where every non-empty value parses as a number.
         df = _coerce_numeric_columns(df)
-    elif suffix in {".xlsx", ".xls"}:
-        df = pd.read_excel(p, engine="openpyxl")
     else:
-        raise ValueError(f"Unsupported file extension '{suffix}' for {p}; use .csv or .xlsx")
+        try:
+            df = pd.read_excel(p, engine="openpyxl")
+        except (BadZipFile, InvalidFileException) as exc:
+            raise ValueError(f"Could not read Excel file {p}: {exc}") from exc
     return normalize_columns(df)
 
 
@@ -147,7 +175,35 @@ def _values_equal(a, b) -> bool:
             return fa == fb
     except (TypeError, ValueError):
         pass
-    return a == b
+    try:
+        result = a == b
+        return bool(result)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_missing_value(value) -> bool:
+    """True for None/NaN/pd.NA and blank-or-whitespace strings."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+_MISSING_KEY = "<NA>"
+
+
+def _normalize_key_component(value):
+    """Canonical form for key matching: every missing-like value is one key.
+
+    This makes a blank CSV key (``""``) match a blank XLSX key (``NaN``),
+    consistent with ``_values_equal`` treating ``""`` and ``NaN`` as equal.
+    """
+    return _MISSING_KEY if _is_missing_value(value) else value
 
 
 def _key_tuple(row: pd.Series, key_columns: list[str]) -> tuple:
@@ -155,18 +211,22 @@ def _key_tuple(row: pd.Series, key_columns: list[str]) -> tuple:
 
 
 def _key_label(key: tuple, key_columns: list[str]):
-    if len(key_columns) == 1:
-        value = key[0]
+    def label_of(v):
+        if _is_missing_value(v) or v == _MISSING_KEY:
+            return ""
         # Normalize float-like integral keys (1.0 from XLSX) to int label.
-        if isinstance(value, float) and value.is_integer():
-            return int(value)
-        return value
-    return "|".join(str(v) for v in key)
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        return v
+
+    if len(key_columns) == 1:
+        return label_of(key[0])
+    return "|".join(str(label_of(v)) for v in key)
 
 
 def _dedupe(df: pd.DataFrame, key_columns: list[str]) -> tuple[pd.DataFrame, int, list]:
     """Keep first row per key; return (deduped, duplicate_row_count, duplicate_keys)."""
-    if len(df) == 0:
+    if len(df) == 0 or any(k not in df.columns for k in key_columns):
         return df.copy(), 0, []
     key_series = list(df[key_columns].itertuples(index=False, name=None))
     seen: set[tuple] = set()
@@ -174,9 +234,9 @@ def _dedupe(df: pd.DataFrame, key_columns: list[str]) -> tuple[pd.DataFrame, int
     dup_keys: list = []
     dup_count = 0
     for idx, key in zip(df.index, key_series):
-        # NaN in keys is unhashable-ish (still hashable but nan != nan);
-        # stringify NaN keys consistently.
-        norm_key = tuple("<NA>" if pd.isna(v) else v for v in key)
+        # Missing-like keys (NaN/None/"") canonicalize to one sentinel so
+        # blank keys dedupe and match consistently across CSV/XLSX.
+        norm_key = tuple(_normalize_key_component(v) for v in key)
         if norm_key in seen:
             dup_count += 1
             if _key_label(key, key_columns) not in dup_keys:
@@ -208,23 +268,38 @@ def compare_tables(
         unchanged, plus duplicate-key counts.
 
     Raises:
-        ValueError: if a key column is missing from either table or a
-            table has no columns.
+        ValueError: if a key column is missing from a table that has columns
+            (the message lists the available columns). A table with no
+            columns at all (e.g. from an empty file) instead yields a
+            graceful empty diff: all of the other side's rows are
+            added/removed, or an all-zero summary if both sides are empty.
     """
     old_n = normalize_columns(old)
     new_n = normalize_columns(new)
 
+    # A table with no columns at all (e.g. a 0-byte file loaded as an empty
+    # frame) compares gracefully: its rows are all added/removed against the
+    # other side, and two such tables give an all-zero summary. The key
+    # presence check below therefore only applies to tables that have columns.
+    old_no_cols = len(old_n.columns) == 0
+    new_no_cols = len(new_n.columns) == 0
+
     if key_columns is None:
-        keys = infer_key_columns(old_n)
+        if not old_no_cols:
+            keys = infer_key_columns(old_n)
+        elif not new_no_cols:
+            keys = infer_key_columns(new_n)
+        else:
+            keys = []
     elif isinstance(key_columns, str):
         keys = [normalize_column_name(k) for k in key_columns.split(",") if k.strip()]
     else:
         keys = [normalize_column_name(k) for k in key_columns]
 
     for key in keys:
-        if key not in old_n.columns:
+        if not old_no_cols and key not in old_n.columns:
             raise ValueError(f"Key column '{key}' missing from old table (columns: {list(old_n.columns)})")
-        if key not in new_n.columns:
+        if not new_no_cols and key not in new_n.columns:
             raise ValueError(f"Key column '{key}' missing from new table (columns: {list(new_n.columns)})")
 
     rows_in = int(len(old_n))
@@ -233,11 +308,13 @@ def compare_tables(
     old_d, dup_old, dup_old_keys = _dedupe(old_n, keys) if len(old_n) else (old_n.copy(), 0, [])
     new_d, dup_new, dup_new_keys = _dedupe(new_n, keys) if len(new_n) else (new_n.copy(), 0, [])
 
-    # Index by key tuple (stringify NaN consistently, as in _dedupe).
+    # Index by canonical key tuple (missing-like values unified, as in _dedupe).
     def index_by_key(df: pd.DataFrame) -> dict[tuple, pd.Series]:
         out: dict[tuple, pd.Series] = {}
+        if any(c not in df.columns for c in keys):
+            return out
         for _, row in df.iterrows():
-            k = tuple("<NA>" if pd.isna(row[c]) else row[c] for c in keys)
+            k = tuple(_normalize_key_component(row[c]) for c in keys)
             out[k] = row
         return out
 

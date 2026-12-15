@@ -66,10 +66,9 @@ def write_diff_report(result: DiffResult, output: str | Path) -> Path:
             frame.to_excel(writer, sheet_name=name, index=False)
         for name in sheets:
             ws = writer.book[name]
-            try:
-                ws.sheet_properties.pageSetUpPr.fitToPage = True
-            except Exception:
-                pass
+            page_setup = ws.sheet_properties.pageSetUpPr
+            if page_setup is not None:
+                page_setup.fitToPage = True
             _format_sheet(ws)
             if name == "Summary":
                 ws["A1"].font = _HEADER_FONT
