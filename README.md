@@ -121,4 +121,4 @@ examples/               generate_sample_data.py, run_demo.py, data/
 
 MIT © 2026 Iver Santiago Rincon Prada — see [LICENSE](LICENSE).
 
-Author: Iver Santiago Rincon Prada &lt;soyangusmacgyver@gmail.com&gt;
+Author: Iver Santiago Rincon Prada &lt;iversantiagorinconprada@gmail.com&gt;
